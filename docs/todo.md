@@ -34,7 +34,9 @@ Paseo・ZCode 本体の改変は禁止。対応範囲はこの Provider に限�
 
 ## 今回追加しない機能
 
-Browser/Computer Use（このプロバイダでは動かないため、ADR 19 でモデルから隠す。[検証記録](verification.md)）、一般的な rewind、独立した Paseo 子エージェント管理、Hook 信頼レビュー画面、Workflow 操作 UI、Goal の操作ボタン（一時停止・再開は `/goal` コマンドと停止で行う。表示はピルで対応済み、ADR 27）、ゴールを消す操作（V4 にコマンドが無い）、カスタム system prompt、非永続会話、モデルへの JSON Schema 出力制約。通常の ZCode tools / skills / MCP は native に委ねる。
+Browser/Computer Use（このプロバイダでは動かないため、ADR 19 でモデルから隠す。[検証記録](verification.md)）、独立した Paseo 子エージェント管理、Hook 信頼レビュー画面、Workflow 操作 UI、Goal の操作ボタン（一時停止・再開は `/goal` コマンドと停止で行う。表示はピルで対応済み、ADR 27）、ゴールを消す操作（V4 にコマンドが無い）、カスタム system prompt、非永続会話、モデルへの JSON Schema 出力制約。通常の ZCode tools / skills / MCP は native に委ねる。
+
+ファイルの rewind は対応した（`session.revert.files`、ADR 38）。会話の rewind と会話とファイルの rewind は宣言しない。V4 に会話だけを切り詰めるコマンドが無く、`editUserQuery` は入力を新しいターンとして送り直すので、Paseo の「対象の入力とその後を消して入力欄へ戻す」契約と一致しないためである。
 
 Paseo 標準の quota/リセット時刻/初期 usage 表示は公開プラグイン API の範囲でのみ対応する。本体変更や別の表示への置き換えは提案・実装しない。新しい公開 API が導入された時に契約と実 UI の両方を再評価する。
 

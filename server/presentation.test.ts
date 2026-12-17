@@ -406,3 +406,30 @@ it("names another ZCode session or an extension that sent input", () => {
     input({ kind: "pluginUi", pluginId: "acme", toolCallId: "t" }),
   ).toMatchObject({ type: "user_message", text: "Run the tests" });
 });
+it("gives a real user message a file rewind token keyed by its entity", () => {
+  const row = (overrides: Record<string, unknown> = {}) =>
+    ({
+      rowId: 14,
+      turnId: "p",
+      productTurnId: "p",
+      entityId: "entity-14",
+      createdAt: 1,
+      createdAtSeq: 1,
+      kind: "userInput",
+      origin: "realUser",
+      text: "Change the note",
+      ...overrides,
+    }) as any;
+  expect(rowTimeline(row())).toMatchObject({
+    type: "user_message",
+    messageId: "entity-14",
+    revertToken: { version: 1, entityId: "entity-14" },
+  });
+  // Input that did not start a user turn is not a message to rewind.
+  expect(rowTimeline(row({ origin: "goalContinuation" }))).toMatchObject({
+    type: "notification",
+  });
+  expect(
+    rowTimeline(row({ entityId: undefined, sourceCommandId: "cmd" })),
+  ).not.toHaveProperty("revertToken");
+});
