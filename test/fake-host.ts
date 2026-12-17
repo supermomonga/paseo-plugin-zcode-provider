@@ -82,6 +82,14 @@ export class FakeBridge implements HostBridge {
   /** The reason a rejected admission carries, such as 3.18's modelUnavailable. */
   rejectionReason?: string;
   afterAdmit?: () => Promise<void>;
+  /** Commands applyFileRewind that reached this fake ZCode. */
+  rewinds: Array<{ envelope: any }> = [];
+  /** Simulates ZCode refusing the file rewind because a file is unsafe. */
+  rewindUnsafe = false;
+  /** Simulates ZCode rejecting the file rewind outright. */
+  rewindRejected = false;
+  /** Simulates one stale ACK after the projection moved to a newer revision. */
+  staleRewindOnce = false;
   private failures = new Set<(e: AdapterError) => void>();
   constructor(public current: SessionSnapshot) {
     this.selectionView = {
@@ -259,6 +267,36 @@ export class FakeBridge implements HostBridge {
               cacheReadTokens: 3,
               cacheWriteTokens: 0,
             },
+          },
+        },
+      },
+    ]);
+  }
+  /** Marks a finished turn as one whose file changes ZCode still tracks. */
+  async makeRewindable(turnId: string) {
+    const header = this.state.rows.window.find(
+      (r): r is TurnHeaderRow => r.kind === "turnHeader" && r.turnId === turnId,
+    )!;
+    await this.deltas([
+      {
+        op: "row.upserted",
+        row: {
+          ...header,
+          actions: { canRewindFiles: true },
+          fileChanges: {
+            additions: 2,
+            deletions: 1,
+            files: 1,
+            state: "active",
+          },
+        } as ConversationRow,
+      },
+      {
+        op: "state.updated",
+        patch: {
+          availability: {
+            ...this.state.availability,
+            rewindFiles: { allowed: true },
           },
         },
       },
@@ -800,7 +838,131 @@ export class FakeBridge implements HostBridge {
               },
             },
           ]);
-        else throw new Error(`Unimplemented test command ${type}`);
+        else if (type === "applyFileRewind") {
+          const envelope = params.envelope;
+          const { target } = payload;
+          this.rewinds.push({ envelope });
+          const atDecision = this.state.revision;
+          if (this.staleRewindOnce) {
+            this.staleRewindOnce = false;
+            // A frame moved the projection before ZCode decided the command.
+            await this.deltas([
+              { op: "state.updated", patch: { usage: this.state.usage } },
+            ]);
+            result = {
+              commandId,
+              status: "stale",
+              reasonCode: "proto.staleRevision",
+              revisionAtDecision: this.state.revision,
+            };
+            break;
+          }
+          const header = this.state.rows.window.find(
+            (r): r is TurnHeaderRow =>
+              r.kind === "turnHeader" &&
+              r.rowId === target?.rowId &&
+              r.entityId === target?.entityId,
+          );
+          if (!header) {
+            result = {
+              commandId,
+              status: "stale",
+              reasonCode: "proto.staleTarget",
+              revisionAtDecision: atDecision,
+            };
+          } else if (envelope.baseRevision !== atDecision) {
+            result = {
+              commandId,
+              status: "stale",
+              reasonCode: "proto.staleRevision",
+              revisionAtDecision: atDecision,
+            };
+          } else if (envelope.baseLogEpoch !== this.state.logEpoch) {
+            result = {
+              commandId,
+              status: "stale",
+              reasonCode: "proto.staleLogEpoch",
+              revisionAtDecision: atDecision,
+            };
+          } else if (
+            header.actions?.canRewindFiles !== true ||
+            this.state.availability.rewindFiles?.allowed === false ||
+            this.rewindRejected
+          ) {
+            result = {
+              commandId,
+              status: "rejected",
+              reasonCode: "guard.actionUnavailable",
+              revisionAtDecision: atDecision,
+            };
+          } else if (this.rewindUnsafe) {
+            result = {
+              commandId,
+              status: "accepted",
+              revisionAtDecision: atDecision,
+              result: {
+                type: "applyFileRewind",
+                applied: false,
+                preview: {
+                  canApply: false,
+                  ignoredFiles: [],
+                  safeFiles: [],
+                  unsafeFiles: [
+                    {
+                      currentHash: "changed",
+                      expectedHash: "recorded",
+                      operationCount: 1,
+                      path: "note.txt",
+                      reason: "external_modified",
+                      toolNames: ["Write"],
+                    },
+                  ],
+                },
+                response:
+                  "File rewind was not applied because at least one file is unsafe.",
+              },
+            };
+          } else {
+            const { actions: _actions, ...rest } = header;
+            await this.deltas([
+              {
+                op: "row.upserted",
+                row: {
+                  ...rest,
+                  fileChanges: {
+                    additions: 2,
+                    deletions: 1,
+                    files: 1,
+                    state: "reverted",
+                  },
+                } as ConversationRow,
+              },
+            ]);
+            result = {
+              commandId,
+              status: "accepted",
+              revisionAtDecision: atDecision,
+              result: {
+                type: "applyFileRewind",
+                applied: true,
+                preview: {
+                  canApply: true,
+                  ignoredFiles: [],
+                  safeFiles: [
+                    {
+                      action: "restore",
+                      operationCount: 1,
+                      path: "note.txt",
+                      toolNames: ["Write"],
+                    },
+                  ],
+                  unsafeFiles: [],
+                },
+                response: "Restored 1 file.",
+              },
+            };
+          }
+        } else throw new Error(`Unimplemented test command ${type}`);
         break;
       }
       default:

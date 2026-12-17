@@ -29,6 +29,7 @@ export type ZCodeErrorCode =
   | "UNSUPPORTED_CONTENT"
   | "SESSION_NOT_FOUND"
   | "SESSION_BUSY"
+  | "REWIND_UNAVAILABLE"
   | "INTERACTION_UNSUPPORTED";
 
 export class AdapterError extends Error {

@@ -6,6 +6,7 @@ import type {
   ProviderToolCallDetail,
   ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
+import { z } from "zod";
 import type {
   ConversationRow,
   HookInvocationRow,
@@ -17,6 +18,14 @@ import type {
 } from "./vendor/zcode/packages/shared/src/zcode-protocol-v4/snapshot.js";
 import { AdapterError } from "./errors.js";
 import { jsonValue, record, planMarkdown } from "./mapping.js";
+
+// Paseo hands this opaque value back in `session.revert`. The row's entityId is
+// the stable identity of the message across rowId renumbering, so the rewind
+// resolves the message's turn in the current projection when it runs.
+export const revertTokenSchema = z
+  .object({ version: z.literal(1), entityId: z.string().min(1) })
+  .strict();
+export type ZCodeRevertToken = z.infer<typeof revertTokenSchema>;
 
 export function rowTimeline(
   row: ConversationRow,
@@ -43,23 +52,28 @@ export function rowTimeline(
           level: "info",
           message: `${sender} sent: ${row.text}`,
         };
-      return row.origin === "realUser"
-        ? {
-            id,
-            type: "user_message",
-            text: [
-              row.text,
-              ...(row.attachments ?? []).map(
-                (a) =>
-                  `[Attachment: ${a.fileName} (${a.mime}, ${a.bytes} bytes)]`,
-              ),
-            ]
-              .filter(Boolean)
-              .join("\n\n"),
-            messageId: row.sourceCommandId ?? row.entityId,
-            ...(clientMessageId ? { clientMessageId } : {}),
-          }
-        : { id, type: "notification", level: "info", message: row.text };
+      if (row.origin !== "realUser")
+        return { id, type: "notification", level: "info", message: row.text };
+      // ZCode rewinds files by the turn's turnHeader row; the token names the
+      // message, and the plugin resolves that turn when Paseo asks.
+      const revertToken: ZCodeRevertToken | undefined = row.entityId
+        ? { version: 1, entityId: row.entityId }
+        : undefined;
+      return {
+        id,
+        type: "user_message",
+        text: [
+          row.text,
+          ...(row.attachments ?? []).map(
+            (a) => `[Attachment: ${a.fileName} (${a.mime}, ${a.bytes} bytes)]`,
+          ),
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        messageId: row.sourceCommandId ?? row.entityId,
+        ...(clientMessageId ? { clientMessageId } : {}),
+        ...(revertToken ? { revertToken } : {}),
+      };
     }
     case "assistantText":
       return {
