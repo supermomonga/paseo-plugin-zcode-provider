@@ -19,6 +19,7 @@ import type {
 import type { GoalState } from "./vendor/zcode/packages/shared/src/zcode-protocol-v4/snapshot.js";
 import { Conversation, conversationCommand } from "./conversation.js";
 import {
+  revertTokenSchema,
   rowTimeline,
   usage,
   presentInteraction,
@@ -973,6 +974,113 @@ export class ZCodeSession {
       "NATIVE_PROTOCOL_ERROR",
       "ZCode configuration remained stale",
     );
+  }
+  /**
+   * Rewinds workspace files to their state before the turn that started from
+   * the token's message. ZCode applies file rewind only to a finished turn
+   * whose recorded file changes are still active, and refuses safely when a
+   * file changed outside ZCode.
+   */
+  async revertFiles(token: unknown): Promise<void> {
+    this.assertOpen();
+    const parsed = revertTokenSchema.safeParse(token);
+    if (!parsed.success)
+      throw new AdapterError(
+        "INVALID_CONFIGURATION",
+        "ZCode rewind token is invalid",
+      );
+    const entityId = parsed.data.entityId;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const target = this.fileRewindTarget(entityId);
+      const revision = this.state.revision;
+      const logEpoch = this.state.logEpoch;
+      const ack = await conversationCommand(
+        this.bridge,
+        this.workspace,
+        this.id,
+        "applyFileRewind",
+        { target },
+        { revision, logEpoch },
+      );
+      if (ack.status === "accepted") {
+        if (ack.result?.type !== "applyFileRewind")
+          throw new AdapterError(
+            "NATIVE_PROTOCOL_ERROR",
+            "ZCode did not answer the file rewind",
+          );
+        if (!ack.result.applied)
+          throw new AdapterError(
+            "REWIND_UNAVAILABLE",
+            "ZCode could not rewind the files safely",
+          );
+        return;
+      }
+      if (ack.status === "stale" && ack.reasonCode !== "proto.staleTarget") {
+        // A newer projection moved the revision or the log epoch. Wait for it
+        // to arrive so the retry reads its target and CAS values from it.
+        if (
+          this.state.logEpoch === logEpoch &&
+          this.state.revision < ack.revisionAtDecision
+        )
+          await this.conversation
+            .waitFor(
+              () =>
+                this.state.logEpoch !== logEpoch ||
+                this.state.revision >= ack.revisionAtDecision,
+              2_000,
+            )
+            .catch(() => undefined);
+        continue;
+      }
+      throw new AdapterError(
+        "REWIND_UNAVAILABLE",
+        `ZCode rejected the file rewind (${ack.reasonCode ?? ack.status})`,
+      );
+    }
+    throw new AdapterError(
+      "REWIND_UNAVAILABLE",
+      "ZCode kept changing while rewinding the files",
+    );
+  }
+  private fileRewindTarget(entityId: string): {
+    rowId: number;
+    entityId: string;
+  } {
+    const rows = this.state.rows.window;
+    const user = rows.find(
+      (row) => row.kind === "userInput" && row.entityId === entityId,
+    );
+    if (!user)
+      throw new AdapterError(
+        "REWIND_UNAVAILABLE",
+        "ZCode no longer has the message to rewind",
+      );
+    const header = rows.find(
+      (row): row is TurnHeaderRow =>
+        row.kind === "turnHeader" && row.turnId === user.turnId,
+    );
+    if (!header?.entityId)
+      throw new AdapterError(
+        "NATIVE_PROTOCOL_ERROR",
+        "ZCode has no turn header for the message",
+      );
+    if (header.state === "running")
+      throw new AdapterError(
+        "SESSION_BUSY",
+        "ZCode is still running the turn of this message",
+      );
+    if (header.actions?.canRewindFiles !== true)
+      throw new AdapterError(
+        "REWIND_UNAVAILABLE",
+        "ZCode has no file changes to rewind for this message",
+      );
+    const availability = this.state.availability.rewindFiles;
+    if (availability && !availability.allowed)
+      throw new AdapterError(
+        "SESSION_BUSY",
+        "ZCode cannot rewind files while it is busy",
+      );
+    return { rowId: header.rowId, entityId: header.entityId };
   }
   async respondToPermission(
     id: string,

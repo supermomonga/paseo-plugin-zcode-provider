@@ -1,4 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
+import type {
+  ProviderEvent,
+  ProviderTimelineItem,
+} from "@getpaseo/plugin/server/provider";
+import type { TurnHeaderRow } from "../server/vendor/zcode/packages/shared/src/zcode-protocol-v4/rows.js";
 import { providerFixture } from "./provider-fixture.js";
 import { completeTurn } from "./fake-host.js";
 import { AdapterError } from "../server/errors.js";
@@ -997,4 +1002,199 @@ it("says why ZCode refused the input when its model is unavailable", async () =>
     result: { error: { code: "NATIVE_INPUT_REJECTED" } },
   });
   expect(f.events.some((e) => e.type === "session.runtime_failed")).toBe(false);
+});
+
+function userMessageItem(f: Awaited<ReturnType<typeof providerFixture>>) {
+  const event = f.events.find(
+    (e): e is Extract<ProviderEvent, { type: "timeline.item" }> =>
+      e.type === "timeline.item" && e.item.type === "user_message",
+  );
+  if (!event) throw new Error("Missing user_message timeline item");
+  return event.item as Extract<ProviderTimelineItem, { type: "user_message" }>;
+}
+function turnHeader(
+  f: Awaited<ReturnType<typeof providerFixture>>,
+  turnId: string,
+) {
+  return f.host.state.rows.window.find(
+    (r): r is TurnHeaderRow => r.kind === "turnHeader" && r.turnId === turnId,
+  )!;
+}
+async function completedTurn(f: Awaited<ReturnType<typeof providerFixture>>) {
+  await f.open();
+  await f.prompt("m1", "change the note");
+  await completeTurn(f.host);
+  await f.wait((e) => e.type === "session.turn" && e.state === "completed");
+  const message = userMessageItem(f);
+  const user = f.host.state.rows.window.find(
+    (r) => r.kind === "userInput" && r.origin === "realUser",
+  )!;
+  return { message, user };
+}
+const revertRequest = (
+  requestId: string,
+  token: unknown,
+  scope: "files" | "conversation" | "both" = "files",
+) =>
+  ({
+    type: "session.revert" as const,
+    requestId,
+    sessionId: "public",
+    token,
+    scope,
+  }) as any;
+const settled = (
+  f: Awaited<ReturnType<typeof providerFixture>>,
+  requestId: string,
+) =>
+  f.wait(
+    (e) =>
+      (e.type === "request.completed" || e.type === "request.failed") &&
+      e.requestId === requestId,
+  );
+
+it("rewinds the files of a message's turn through applyFileRewind", async () => {
+  const f = await fixture();
+  const { message, user } = await completedTurn(f);
+  // Paseo's rewind target and the plugin's token both follow ZCode's stable entity identity.
+  expect(message.revertToken).toEqual({
+    version: 1,
+    entityId: user.entityId,
+  });
+  await f.host.makeRewindable(user.turnId!);
+  const header = turnHeader(f, user.turnId!);
+  await f.send(revertRequest("rewind", message.revertToken));
+  expect(await settled(f, "rewind")).toMatchObject({
+    type: "request.completed",
+  });
+  expect(f.host.rewinds).toHaveLength(1);
+  expect(f.host.rewinds[0]!.envelope).toMatchObject({
+    type: "applyFileRewind",
+    baseRevision: expect.any(Number),
+    baseLogEpoch: f.host.state.logEpoch,
+    payload: { target: { rowId: header.rowId, entityId: header.entityId } },
+  });
+  const reverted = turnHeader(f, user.turnId!);
+  expect(reverted.fileChanges?.state).toBe("reverted");
+  expect(reverted.actions?.canRewindFiles).toBeUndefined();
+});
+
+it("declares file rewind only, not conversation rewind", async () => {
+  const f = await fixture();
+  await f.open();
+  const opened = f.events.find((e) => e.type === "session.opened");
+  expect(opened).toMatchObject({
+    capabilities: expect.arrayContaining(["session.revert.files"]),
+  });
+  const capabilities = (opened as { capabilities: readonly string[] })
+    .capabilities;
+  expect(capabilities).not.toContain("session.revert.conversation");
+  expect(capabilities).not.toContain("session.revert.both");
+  await f.prompt("m1", "hello");
+  const message = userMessageItem(f);
+  await expect(
+    f.send(revertRequest("conversation", message.revertToken, "conversation")),
+  ).rejects.toThrow("Provider does not support session.revert.conversation");
+  expect(f.host.rewinds).toHaveLength(0);
+});
+
+it("reports why a file rewind cannot run without sending it to ZCode", async () => {
+  const f = await fixture();
+  await f.open();
+  await f.prompt("m1", "change the note");
+  const message = userMessageItem(f);
+  const user = f.host.state.rows.window.find(
+    (r) => r.kind === "userInput" && r.origin === "realUser",
+  )!;
+  // The turn is still running.
+  await f.send(revertRequest("running", message.revertToken));
+  expect(await settled(f, "running")).toMatchObject({
+    type: "request.failed",
+    error: {
+      code: "SESSION_BUSY",
+      message: expect.stringMatching(/^ZCode is busy right now\./),
+    },
+  });
+  // The finished turn changed no files.
+  await completeTurn(f.host);
+  await f.wait((e) => e.type === "session.turn" && e.state === "completed");
+  await f.send(revertRequest("no-changes", message.revertToken));
+  expect(await settled(f, "no-changes")).toMatchObject({
+    type: "request.failed",
+    error: {
+      code: "REWIND_UNAVAILABLE",
+      message: expect.stringMatching(/^ZCode cannot rewind the files/),
+    },
+  });
+  // ZCode holds the session's file rewind lock.
+  await f.host.makeRewindable(user.turnId!);
+  await f.host.deltas([
+    {
+      op: "state.updated",
+      patch: {
+        availability: {
+          ...f.host.state.availability,
+          rewindFiles: { allowed: false, reasonCode: "fileRewindUnavailable" },
+        },
+      },
+    },
+  ]);
+  await f.send(revertRequest("locked", message.revertToken));
+  expect(await settled(f, "locked")).toMatchObject({
+    type: "request.failed",
+    error: { code: "SESSION_BUSY" },
+  });
+  // The message is gone and the token is malformed.
+  await f.send(
+    revertRequest("missing", { version: 1, entityId: "entity-gone" }),
+  );
+  expect(await settled(f, "missing")).toMatchObject({
+    type: "request.failed",
+    error: { code: "REWIND_UNAVAILABLE" },
+  });
+  await f.send(revertRequest("invalid", { version: 9 }));
+  expect(await settled(f, "invalid")).toMatchObject({
+    type: "request.failed",
+    error: {
+      code: "INVALID_CONFIGURATION",
+      message: "ZCode rewind token is invalid",
+    },
+  });
+  expect(f.host.rewinds).toHaveLength(0);
+});
+
+it("fails the file rewind when ZCode refuses or cannot apply it safely", async () => {
+  const f = await fixture();
+  const { message, user } = await completedTurn(f);
+  await f.host.makeRewindable(user.turnId!);
+  f.host.rewindUnsafe = true;
+  await f.send(revertRequest("unsafe", message.revertToken));
+  expect(await settled(f, "unsafe")).toMatchObject({
+    type: "request.failed",
+    error: { code: "REWIND_UNAVAILABLE" },
+  });
+  f.host.rewindUnsafe = false;
+  f.host.rewindRejected = true;
+  await f.send(revertRequest("rejected", message.revertToken));
+  expect(await settled(f, "rejected")).toMatchObject({
+    type: "request.failed",
+    error: { code: "REWIND_UNAVAILABLE" },
+  });
+  expect(f.host.rewinds).toHaveLength(2);
+});
+
+it("retries a file rewind with the newer revision after a stale ACK", async () => {
+  const f = await fixture();
+  const { message, user } = await completedTurn(f);
+  await f.host.makeRewindable(user.turnId!);
+  const before = f.host.state.revision;
+  f.host.staleRewindOnce = true;
+  await f.send(revertRequest("rewind", message.revertToken));
+  expect(await settled(f, "rewind")).toMatchObject({
+    type: "request.completed",
+  });
+  expect(f.host.rewinds).toHaveLength(2);
+  expect(f.host.rewinds[0]!.envelope.baseRevision).toBe(before);
+  expect(f.host.rewinds[1]!.envelope.baseRevision).toBe(before + 1);
+  expect(f.host.rewinds[1]!.envelope.baseLogEpoch).toBe(f.host.state.logEpoch);
 });

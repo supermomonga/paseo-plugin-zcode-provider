@@ -237,7 +237,7 @@ export class Conversation {
       this.state!.queue.items.length === 0
     );
   }
-  waitFor(predicate: () => boolean): Promise<void> {
+  waitFor(predicate: () => boolean, timeoutMs = 30_000): Promise<void> {
     if (this.failure) return Promise.reject(this.failure);
     if (predicate()) return Promise.resolve();
     return new Promise((resolve, reject) => {
@@ -249,7 +249,7 @@ export class Conversation {
             "ZCode did not confirm the requested state",
           ),
         );
-      }, 30_000);
+      }, timeoutMs);
       const off = () => this.waiters.delete(check);
       const check = () => {
         if (this.failure || this.closed || predicate()) {
@@ -281,7 +281,11 @@ export async function conversationCommand(
   sessionId: string,
   type: string,
   payload: unknown,
-  options: { commandId?: string; revision?: number } = {},
+  options: {
+    commandId?: string;
+    revision?: number;
+    logEpoch?: string;
+  } = {},
 ) {
   const commandId = options.commandId ?? randomUUID();
   const envelope = {
@@ -294,6 +298,9 @@ export async function conversationCommand(
     ...(options.revision === undefined
       ? {}
       : { baseRevision: options.revision }),
+    ...(options.logEpoch === undefined
+      ? {}
+      : { baseLogEpoch: options.logEpoch }),
   };
   const validated = parseCommandEnvelope(envelope);
   if (!validated.ok)

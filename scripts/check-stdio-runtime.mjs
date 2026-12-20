@@ -137,7 +137,7 @@ const modelServer = createServer(async (req, res) => {
     const toolName =
       scenario === "question"
         ? "AskUserQuestion"
-        : scenario === "permission"
+        : scenario === "permission" || scenario === "rewind"
           ? "Write"
           : scenario === "subagent"
             ? "Agent"
@@ -169,32 +169,38 @@ const modelServer = createServer(async (req, res) => {
               file_path: join(directory, "workspace", "approved.txt"),
               content: "APPROVED",
             }
-          : scenario === "guarded"
+          : scenario === "rewind"
             ? {
-                // A recursive rm matches ZCode's guarded safety rules.
-                command: "rm -r guarded-fixture",
-                description: "Remove the guarded fixture directory",
+                file_path: join(directory, "workspace", "rewind-fixture.txt"),
+                content: "CHANGED_BY_TURN",
               }
-            : scenario === "background"
+            : scenario === "guarded"
               ? {
-                  command: "sleep 3",
-                  description: "Outlive the foreground turn",
-                  run_in_background: true,
+                  // A recursive rm matches ZCode's guarded safety rules.
+                  command: "rm -r guarded-fixture",
+                  description: "Remove the guarded fixture directory",
                 }
-              : scenario === "subagent"
+              : scenario === "background"
                 ? {
-                    description: "Fixture subagent",
-                    prompt: SUBAGENT_TASK,
-                    // ZCode 4.0 runs every subagent in the background and
-                    // offers no such parameter; earlier runtimes need it.
-                    ...(tool?.function.parameters?.properties?.run_in_background
-                      ? { run_in_background: true }
-                      : {}),
+                    command: "sleep 3",
+                    description: "Outlive the foreground turn",
+                    run_in_background: true,
                   }
-                : {
-                    command: "printf ZCODE_STDIO_BASH_OK",
-                    description: "Verify native shell execution",
-                  };
+                : scenario === "subagent"
+                  ? {
+                      description: "Fixture subagent",
+                      prompt: SUBAGENT_TASK,
+                      // ZCode 4.0 runs every subagent in the background and
+                      // offers no such parameter; earlier runtimes need it.
+                      ...(tool?.function.parameters?.properties
+                        ?.run_in_background
+                        ? { run_in_background: true }
+                        : {}),
+                    }
+                  : {
+                      command: "printf ZCODE_STDIO_BASH_OK",
+                      description: "Verify native shell execution",
+                    };
     const delta = useTool
       ? {
           tool_calls: [
@@ -608,6 +614,51 @@ try {
       `${plugin}:${skill} skill visibility`,
     );
   }
+  // Paseo's Rewind files: ZCode records the Write of the turn as a file
+  // checkpoint, and the provider's applyFileRewind restores the file.
+  const rewoundFile = join(directory, "workspace", "rewind-fixture.txt");
+  await prompt("rewind");
+  assert.equal((await terminal()).state, "completed");
+  assert.equal(await readFile(rewoundFile, "utf8"), "CHANGED_BY_TURN");
+  const rewoundMessage = events.find(
+    (e) => e.type === "timeline.item" && e.item.type === "user_message",
+  ).item;
+  assert.ok(
+    rewoundMessage.revertToken,
+    "A user message must carry a rewind token",
+  );
+  await send({
+    type: "session.revert",
+    requestId: "rewind-files",
+    token: rewoundMessage.revertToken,
+    scope: "files",
+  });
+  await wait(
+    (e) => e.type === "request.completed" && e.requestId === "rewind-files",
+  );
+  await assert.rejects(
+    () => readFile(rewoundFile, "utf8"),
+    (error) => error?.code === "ENOENT",
+    "File rewind must remove the file the message's turn created",
+  );
+  // ZCode marks the turn's file changes reverted, so a second rewind refuses.
+  await send({
+    type: "session.revert",
+    requestId: "rewind-files-again",
+    token: rewoundMessage.revertToken,
+    scope: "files",
+  });
+  const refusedAt = Date.now() + 15000;
+  let refused;
+  while (Date.now() < refusedAt && !refused) {
+    refused = events.find(
+      (e) =>
+        e.type === "request.failed" && e.requestId === "rewind-files-again",
+    );
+    if (!refused) await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(refused?.error?.code, "REWIND_UNAVAILABLE");
+  events = events.filter((e) => e !== refused);
   await configure({ providerOptions: { plan_mode: true } });
   await configure({ mode: "edit" });
   const beforeResume = events.findLast(
@@ -1006,6 +1057,7 @@ try {
           "single ACK/completion",
           "cold resume with Paseo mode and Plan settings",
           "history replay",
+          "file rewind",
           "question",
           "permission",
           ...(guarded ? ["guarded risky-command approval"] : []),

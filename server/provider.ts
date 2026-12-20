@@ -73,6 +73,7 @@ export const CAPABILITIES = [
   "session.list",
   "session.metrics",
   "session.persistence",
+  "session.revert.files",
   "permission",
 ] as const satisfies readonly ProviderCapability[];
 
@@ -213,8 +214,12 @@ export class ZCodeConnection implements ProviderConnection {
     }
     if (input.type === "session.interrupt")
       this.requireSession(input.sessionId).inputGeneration++;
+    // Reverts serialize with prompts and configuration so the revision and
+    // target they read are not racing a queued input.
     const entry =
-      input.type === "session.prompt" || input.type === "session.configure"
+      input.type === "session.prompt" ||
+      input.type === "session.configure" ||
+      input.type === "session.revert"
         ? this.requireSession(input.sessionId)
         : undefined;
     const releaseInput =
@@ -397,11 +402,7 @@ export class ZCodeConnection implements ProviderConnection {
       return;
     }
     if (input.type === "session.open") return this.openSession(input);
-    if (
-      input.type === "session.archive" ||
-      input.type === "session.unarchive" ||
-      input.type === "session.revert"
-    )
+    if (input.type === "session.archive" || input.type === "session.unarchive")
       throw new Error("Unsupported ZCode operation");
     const entry = this.requireSession(input.sessionId);
     switch (input.type) {
@@ -534,6 +535,11 @@ export class ZCodeConnection implements ProviderConnection {
       }
       case "session.interrupt":
         await entry.native.interrupt();
+        break;
+      // Only files can be rewound faithfully: ZCode V4's conversation rewind
+      // (editUserQuery) always resubmits the prompt as a new turn.
+      case "session.revert":
+        await entry.native.revertFiles(input.token);
         break;
       // Paseo asks before releasing an idle runtime; the answer is the reply.
       case "session.can_stop_runtime":
@@ -919,6 +925,10 @@ function publicError(error: unknown): ProviderError {
       "ZCode resume information is unreadable or invalid. No replacement conversation was created.",
     PERSISTENCE_WRITE_FAILED:
       "ZCode resume information could not be saved. The prompt was not sent.",
+    REWIND_UNAVAILABLE:
+      "ZCode cannot rewind the files for this message. The turn may have no file changes, or the files may have changed outside ZCode.",
+    SESSION_BUSY:
+      "ZCode is busy right now. Try again when the current turn ends.",
   };
   // diagnosticError keeps the thrown error as the cause. Only a configuration
   // reason the plugin raised itself is shown; wrapped native or unexpected
