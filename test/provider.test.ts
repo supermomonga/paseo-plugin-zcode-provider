@@ -1079,23 +1079,19 @@ it("rewinds the files of a message's turn through applyFileRewind", async () => 
   expect(reverted.actions?.canRewindFiles).toBeUndefined();
 });
 
-it("declares file rewind only, not conversation rewind", async () => {
+it("declares file, conversation and both rewind scopes", async () => {
   const f = await fixture();
   await f.open();
   const opened = f.events.find((e) => e.type === "session.opened");
-  expect(opened).toMatchObject({
-    capabilities: expect.arrayContaining(["session.revert.files"]),
-  });
   const capabilities = (opened as { capabilities: readonly string[] })
     .capabilities;
-  expect(capabilities).not.toContain("session.revert.conversation");
-  expect(capabilities).not.toContain("session.revert.both");
-  await f.prompt("m1", "hello");
-  const message = userMessageItem(f);
-  await expect(
-    f.send(revertRequest("conversation", message.revertToken, "conversation")),
-  ).rejects.toThrow("Provider does not support session.revert.conversation");
-  expect(f.host.rewinds).toHaveLength(0);
+  expect(capabilities).toEqual(
+    expect.arrayContaining([
+      "session.revert.files",
+      "session.revert.conversation",
+      "session.revert.both",
+    ]),
+  );
 });
 
 it("reports why a file rewind cannot run without sending it to ZCode", async () => {
@@ -1181,6 +1177,206 @@ it("fails the file rewind when ZCode refuses or cannot apply it safely", async (
     error: { code: "REWIND_UNAVAILABLE" },
   });
   expect(f.host.rewinds).toHaveLength(2);
+});
+
+it("defers conversation rewind to the next message and applies editUserQuery", async () => {
+  const f = await fixture();
+  await f.open();
+  await f.prompt("m1", "first message");
+  await completeTurn(f.host);
+  await f.wait((e) => e.type === "session.turn" && e.state === "completed");
+  const message = userMessageItem(f);
+  const user = f.host.state.rows.window.find(
+    (r) => r.kind === "userInput" && r.origin === "realUser",
+  )! as Extract<
+    (typeof f.host.state.rows.window)[number],
+    { kind: "userInput" }
+  >;
+  await f.host.makeEditable(user.rowId);
+  const persistence = (
+    f.events.findLast((e) => e.type === "session.opened") as {
+      persistence: unknown;
+    }
+  ).persistence;
+  await f.send(revertRequest("rewind", message.revertToken, "conversation"));
+  expect(await settled(f, "rewind")).toMatchObject({
+    type: "request.completed",
+  });
+  // Nothing is sent to ZCode until the user sends the next message.
+  expect(f.host.edits).toHaveLength(0);
+  // Paseo closes and reopens the provider session after a conversation rewind.
+  await f.send({
+    type: "session.close",
+    sessionId: "public",
+    requestId: "close-rewind",
+  });
+  await f.wait((e) => e.type === "session.closed" && e.sessionId === "public");
+  f.events.length = 0;
+  expect(await f.open({}, persistence)).toMatchObject({
+    type: "session.ready",
+  });
+  expect(await f.prompt("m2", "edited message")).toMatchObject({
+    result: { type: "turn" },
+  });
+  await completeTurn(f.host);
+  await f.wait((e) => e.type === "session.turn" && e.state === "completed");
+  expect(f.host.edits).toHaveLength(1);
+  expect(f.host.edits[0]!.envelope).toMatchObject({
+    type: "editUserQuery",
+    baseLogEpoch: "epoch",
+    payload: {
+      target: { rowId: user.rowId, entityId: user.entityId },
+      newText: "edited message",
+      workspaceMode: "preserve",
+      mode: "build",
+      planEnabled: false,
+      modelSelection: {
+        providerId: "provider",
+        modelId: "model",
+      },
+    },
+  });
+  const rows = f.host.state.rows.window;
+  expect(
+    rows.some(
+      (r) =>
+        r.kind === "userInput" &&
+        r.origin === "realUser" &&
+        r.text === "edited message",
+    ),
+  ).toBe(true);
+  expect(
+    rows.some((r) => r.kind === "userInput" && r.text === "first message"),
+  ).toBe(false);
+});
+
+it("rejects conversation rewind before the last message", async () => {
+  const f = await fixture();
+  await f.open();
+  await f.prompt("m1", "first message");
+  await completeTurn(f.host);
+  await f.wait((e) => e.type === "session.turn" && e.state === "completed");
+  const first = userMessageItem(f);
+  await f.prompt("m2", "second message");
+  await completeTurn(f.host);
+  await f.wait(
+    (e) =>
+      e.type === "session.turn" &&
+      e.state === "completed" &&
+      f.events.filter(
+        (x) => x.type === "session.turn" && x.state === "completed",
+      ).length >= 2,
+  );
+  await f.send(revertRequest("older", first.revertToken, "conversation"));
+  expect(await settled(f, "older")).toMatchObject({
+    type: "request.failed",
+    error: {
+      code: "REWIND_LAST_MESSAGE_ONLY",
+      message: "ZCode can only rewind the conversation to the last message.",
+    },
+  });
+  expect(f.host.edits).toHaveLength(0);
+});
+
+it("rewinds files immediately and defers the conversation for both scope", async () => {
+  const f = await fixture();
+  const { message, user } = await completedTurn(f);
+  await f.host.makeEditable(user.rowId);
+  await f.host.makeRewindable(user.turnId!);
+  await f.send(revertRequest("both", message.revertToken, "both"));
+  expect(await settled(f, "both")).toMatchObject({
+    type: "request.completed",
+  });
+  expect(f.host.rewinds).toHaveLength(1);
+  expect(f.host.edits).toHaveLength(0);
+  expect(turnHeader(f, user.turnId!).fileChanges?.state).toBe("reverted");
+  expect(await f.prompt("m2", "edited both")).toMatchObject({
+    result: { type: "turn" },
+  });
+  await completeTurn(f.host);
+  expect(f.host.edits).toHaveLength(1);
+  expect(f.host.edits[0]!.envelope.payload).toMatchObject({
+    newText: "edited both",
+    workspaceMode: "preserve",
+  });
+});
+
+it("allows both scope on a turn that changed no files", async () => {
+  const f = await fixture();
+  const { message, user } = await completedTurn(f);
+  await f.host.makeEditable(user.rowId);
+  await f.send(revertRequest("both", message.revertToken, "both"));
+  expect(await settled(f, "both")).toMatchObject({
+    type: "request.completed",
+  });
+  expect(f.host.rewinds).toHaveLength(0);
+  expect(await f.prompt("m2", "edited again")).toMatchObject({
+    result: { type: "turn" },
+  });
+  await completeTurn(f.host);
+  expect(f.host.edits).toHaveLength(1);
+});
+
+it("fails the next message when the deferred rewind target is no longer last", async () => {
+  const f = await fixture();
+  const { message, user } = await completedTurn(f);
+  await f.host.makeEditable(user.rowId);
+  await f.send(revertRequest("rewind", message.revertToken, "conversation"));
+  expect(await settled(f, "rewind")).toMatchObject({
+    type: "request.completed",
+  });
+  // Another message in ZCode replaced the target as the latest editable input.
+  await f.host.append({
+    ...f.host.rowBase(),
+    kind: "userInput",
+    origin: "realUser",
+    text: "written elsewhere",
+    clientId: "zcode-desktop",
+  });
+  expect(await f.prompt("m2", "edited message")).toMatchObject({
+    result: {
+      type: "failed",
+      error: {
+        code: "REWIND_LAST_MESSAGE_ONLY",
+        message: "ZCode can only rewind the conversation to the last message.",
+      },
+    },
+  });
+  expect(f.host.edits).toHaveLength(0);
+});
+
+it("refuses a pending rewind when the next prompt is a command", async () => {
+  const f = await fixture();
+  const { message, user } = await completedTurn(f);
+  await f.host.makeEditable(user.rowId);
+  await f.send(revertRequest("rewind", message.revertToken, "conversation"));
+  expect(await settled(f, "rewind")).toMatchObject({
+    type: "request.completed",
+  });
+  await f.send({
+    type: "session.prompt",
+    sessionId: "public",
+    prompt: {
+      clientMessageId: "cmd",
+      delivery: "auto",
+      input: { type: "command", name: "review", arguments: "src" },
+    },
+  });
+  const failed = await f.wait(
+    (e) => e.type === "session.prompt_result" && e.clientMessageId === "cmd",
+  );
+  expect(failed).toMatchObject({
+    result: {
+      type: "failed",
+      error: {
+        code: "INVALID_CONFIGURATION",
+        message: expect.stringMatching(
+          /waiting for a message to finish the rewind/,
+        ),
+      },
+    },
+  });
+  expect(f.host.edits).toHaveLength(0);
 });
 
 it("retries a file rewind with the newer revision after a stale ACK", async () => {

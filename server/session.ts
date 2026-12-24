@@ -677,10 +677,123 @@ export class ZCodeSession {
       delivery?: "auto" | "steer";
       clearPendingPermissions?: boolean;
       beforeSend?: () => Promise<void>;
+      /**
+       * Local patch: finishes a deferred conversation rewind. ZCode's
+       * editUserQuery rewinds the conversation and immediately resubmits this
+       * prompt as the new turn, so the plugin waits for the next message.
+       */
+      rewind?: { entityId: string };
     },
   ): Promise<{ turnId: string }> {
     this.assertOpen();
     const previous = this.active;
+    if (options?.rewind) {
+      const entityId = options.rewind.entityId;
+      if (previous)
+        throw new AdapterError(
+          "SESSION_BUSY",
+          "ZCode must be idle to rewind the conversation",
+        );
+      return this.admit(
+        undefined,
+        { clientMessageId: options.clientMessageId },
+        async ({ commandId, assertSending, sending }) => {
+          const native = await mapPrompt(prompt, this.workspace);
+          if (!native.content.trim() && !native.attachments.length)
+            throw new AdapterError(
+              "UNSUPPORTED_CONTENT",
+              "ZCode requires nonempty input",
+            );
+          if (parseGoalCommand(native.content))
+            throw new AdapterError(
+              "INVALID_CONFIGURATION",
+              "The /goal command requires a single text input without attachments",
+            );
+          await options.beforeSend?.();
+          assertSending();
+          const attachments = await uploadAttachments(
+            this.bridge,
+            this.workspace,
+            this.id,
+            native.attachments,
+            assertSending,
+          );
+          assertSending();
+          const config = this.state.config;
+          if (!config.modelSelection?.options?.reasoningLevel)
+            throw new AdapterError(
+              "INVALID_CONFIGURATION",
+              "Select a ZCode model and reasoning level before sending",
+            );
+          sending();
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const target = this.conversationRewindTarget(entityId);
+            const revision = this.state.revision;
+            const logEpoch = this.state.logEpoch;
+            const ack = await conversationCommand(
+              this.bridge,
+              this.workspace,
+              this.id,
+              "editUserQuery",
+              {
+                target,
+                newText: native.content,
+                ...(attachments.length ? { attachments } : {}),
+                modelSelection: config.modelSelection,
+                mode: config.mode,
+                planEnabled: config.planEnabled === true,
+                workspaceMode: "preserve",
+              },
+              { commandId, revision, logEpoch },
+            );
+            if (ack.status === "accepted") {
+              if (
+                ack.result?.type !== "editUserQuery" ||
+                ack.result.disposition !== "rewind"
+              )
+                throw new AdapterError(
+                  "NATIVE_PROTOCOL_ERROR",
+                  "ZCode did not rewind the conversation",
+                );
+              return;
+            }
+            if (
+              ack.status === "stale" &&
+              ack.reasonCode !== "proto.staleTarget" &&
+              ack.reasonCode !== "guard.latestQueryEditOnly"
+            ) {
+              if (
+                this.state.logEpoch === logEpoch &&
+                this.state.revision < ack.revisionAtDecision
+              )
+                await this.conversation
+                  .waitFor(
+                    () =>
+                      this.state.logEpoch !== logEpoch ||
+                      this.state.revision >= ack.revisionAtDecision,
+                    2_000,
+                  )
+                  .catch(() => undefined);
+              continue;
+            }
+            if (
+              ack.reasonCode === "proto.staleTarget" ||
+              ack.reasonCode === "guard.actionUnavailable" ||
+              ack.reasonCode === "guard.latestQueryEditOnly"
+            )
+              throw new AdapterError(
+                "REWIND_LAST_MESSAGE_ONLY",
+                `ZCode rejected the rewind (${ack.reasonCode})`,
+              );
+            throw inputRejected(ack, "ZCode rejected the edit");
+          }
+          throw new AdapterError(
+            "REWIND_LAST_MESSAGE_ONLY",
+            "ZCode kept changing while rewinding the conversation",
+          );
+        },
+      );
+    }
     if (previous?.cancelled || (options?.delivery === "steer" && !previous))
       throw new AdapterError(
         "SESSION_BUSY",
@@ -981,7 +1094,10 @@ export class ZCodeSession {
    * whose recorded file changes are still active, and refuses safely when a
    * file changed outside ZCode.
    */
-  async revertFiles(token: unknown): Promise<void> {
+  async revertFiles(
+    token: unknown,
+    options: { allowNoFileChanges?: boolean } = {},
+  ): Promise<void> {
     this.assertOpen();
     const parsed = revertTokenSchema.safeParse(token);
     if (!parsed.success)
@@ -991,7 +1107,8 @@ export class ZCodeSession {
       );
     const entityId = parsed.data.entityId;
     for (let attempt = 0; attempt < 4; attempt++) {
-      const target = this.fileRewindTarget(entityId);
+      const target = this.fileRewindTarget(entityId, options);
+      if (!target) return;
       const revision = this.state.revision;
       const logEpoch = this.state.logEpoch;
       const ack = await conversationCommand(
@@ -1042,10 +1159,10 @@ export class ZCodeSession {
       "ZCode kept changing while rewinding the files",
     );
   }
-  private fileRewindTarget(entityId: string): {
-    rowId: number;
-    entityId: string;
-  } {
+  private fileRewindTarget(
+    entityId: string,
+    options: { allowNoFileChanges?: boolean } = {},
+  ): { rowId: number; entityId: string } | undefined {
     const rows = this.state.rows.window;
     const user = rows.find(
       (row) => row.kind === "userInput" && row.entityId === entityId,
@@ -1069,11 +1186,20 @@ export class ZCodeSession {
         "SESSION_BUSY",
         "ZCode is still running the turn of this message",
       );
-    if (header.actions?.canRewindFiles !== true)
+    if (header.actions?.canRewindFiles !== true) {
+      // "Rewind conversation and files": a turn without active file changes
+      // has nothing to restore, so only the conversation part remains.
+      if (
+        options.allowNoFileChanges &&
+        (header.fileChanges === undefined ||
+          header.fileChanges.state !== "active")
+      )
+        return undefined;
       throw new AdapterError(
         "REWIND_UNAVAILABLE",
         "ZCode has no file changes to rewind for this message",
       );
+    }
     const availability = this.state.availability.rewindFiles;
     if (availability && !availability.allowed)
       throw new AdapterError(
@@ -1081,6 +1207,53 @@ export class ZCodeSession {
         "ZCode cannot rewind files while it is busy",
       );
     return { rowId: header.rowId, entityId: header.entityId };
+  }
+  /**
+   * Local patch: validates that `editUserQuery` can target the token's
+   * message. ZCode only allows editing the latest real-user input, and the
+   * rewind is deferred until the next message replaces it.
+   */
+  checkConversationRewind(token: unknown): string {
+    this.assertOpen();
+    const parsed = revertTokenSchema.safeParse(token);
+    if (!parsed.success)
+      throw new AdapterError(
+        "INVALID_CONFIGURATION",
+        "ZCode rewind token is invalid",
+      );
+    this.conversationRewindTarget(parsed.data.entityId);
+    return parsed.data.entityId;
+  }
+  private conversationRewindTarget(entityId: string): {
+    rowId: number;
+    entityId: string;
+  } {
+    const rows = this.state.rows.window;
+    const user = rows.find(
+      (row) => row.kind === "userInput" && row.entityId === entityId,
+    );
+    if (!user || user.kind !== "userInput")
+      throw new AdapterError(
+        "REWIND_UNAVAILABLE",
+        "ZCode no longer has the message to rewind",
+      );
+    const last = rows.findLast(
+      (row) => row.kind === "userInput" && row.origin === "realUser",
+    );
+    if (!last || last.kind !== "userInput" || last.rowId !== user.rowId)
+      throw new AdapterError(
+        "REWIND_LAST_MESSAGE_ONLY",
+        "ZCode can only rewind the last message of the conversation",
+      );
+    if (
+      user.actions?.canEdit !== true ||
+      user.actions.editDisposition !== "rewind"
+    )
+      throw new AdapterError(
+        "REWIND_LAST_MESSAGE_ONLY",
+        "ZCode cannot rewind this message",
+      );
+    return { rowId: user.rowId, entityId };
   }
   async respondToPermission(
     id: string,

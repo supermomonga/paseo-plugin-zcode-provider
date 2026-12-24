@@ -146,7 +146,7 @@ const modelServer = createServer(async (req, res) => {
     // Each turn toward a goal only replies; the verifier decides the rest.
     // A compaction asks for a summary and rejects tool calls.
     const useTool =
-      modelCalls++ === 0 && !["goal", "compact"].includes(scenario);
+      modelCalls++ === 0 && !["goal", "compact", "plain"].includes(scenario);
     if (useTool)
       assert.ok(tool, `${toolName} must be exposed by the real Agent`);
     const args =
@@ -659,6 +659,76 @@ try {
   }
   assert.equal(refused?.error?.code, "REWIND_UNAVAILABLE");
   events = events.filter((e) => e !== refused);
+  // Paseo's Rewind conversation: ZCode has no truncate-only command, so the
+  // provider defers editUserQuery until the next message while Paseo closes
+  // and reopens the provider session.
+  const rewindMessages = () =>
+    events
+      .filter(
+        (e) => e.type === "timeline.item" && e.item.type === "user_message",
+      )
+      .map((e) => ({ text: e.item.text, token: e.item.revertToken }));
+  await prompt("plain", "first message");
+  assert.equal((await terminal()).state, "completed");
+  await prompt("plain", "second message");
+  assert.equal((await terminal()).state, "completed");
+  const secondMessage = rewindMessages().find(
+    (m) => m.text === "second message",
+  );
+  assert.ok(secondMessage?.token, "A user message must carry a rewind token");
+  await send({
+    type: "session.revert",
+    requestId: "rewind-conversation",
+    token: secondMessage.token,
+    scope: "conversation",
+  });
+  await wait(
+    (e) =>
+      e.type === "request.completed" && e.requestId === "rewind-conversation",
+  );
+  await send({ type: "session.close", requestId: "close-rewound" });
+  await wait((e) => e.type === "session.closed");
+  events = [];
+  await open(saved, { mode: "yolo", providerOptions: { plan_mode: false } });
+  events = [];
+  const beforeEdit = modelRequests.length;
+  await send({
+    type: "session.prompt",
+    prompt: {
+      clientMessageId: "rewind-conversation-edited",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [{ type: "text", text: "edited latest message" }],
+      },
+    },
+  });
+  assert.equal(
+    (
+      await wait(
+        (e) =>
+          e.type === "session.prompt_result" &&
+          e.clientMessageId === "rewind-conversation-edited",
+      )
+    ).result.type,
+    "turn",
+  );
+  assert.equal((await terminal()).state, "completed");
+  assert.equal(modelRequests.length - beforeEdit, 1);
+  assert.ok(
+    JSON.stringify(modelRequests.at(-1).messages).includes(
+      "edited latest message",
+    ),
+  );
+  assert.ok(
+    !JSON.stringify(modelRequests.at(-1).messages).includes("second message"),
+    "The rewound turn must be gone from the model request",
+  );
+  assert.deepEqual(
+    rewindMessages().map((m) => m.text),
+    ["edited latest message"],
+    "Only the edited message may be emitted after the deferred rewind",
+  );
   await configure({ providerOptions: { plan_mode: true } });
   await configure({ mode: "edit" });
   const beforeResume = events.findLast(
@@ -1058,6 +1128,7 @@ try {
           "cold resume with Paseo mode and Plan settings",
           "history replay",
           "file rewind",
+          "conversation rewind",
           "question",
           "permission",
           ...(guarded ? ["guarded risky-command approval"] : []),
