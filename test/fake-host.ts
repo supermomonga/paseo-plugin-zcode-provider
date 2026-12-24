@@ -84,6 +84,8 @@ export class FakeBridge implements HostBridge {
   afterAdmit?: () => Promise<void>;
   /** Commands applyFileRewind that reached this fake ZCode. */
   rewinds: Array<{ envelope: any }> = [];
+  /** Commands editUserQuery that reached this fake ZCode. */
+  edits: Array<{ envelope: any }> = [];
   /** Simulates ZCode refusing the file rewind because a file is unsafe. */
   rewindUnsafe = false;
   /** Simulates ZCode rejecting the file rewind outright. */
@@ -269,6 +271,21 @@ export class FakeBridge implements HostBridge {
             },
           },
         },
+      },
+    ]);
+  }
+  /** Marks a message row as ZCode's latest editable real-user input. */
+  async makeEditable(rowId: number) {
+    const row = this.state.rows.window.find(
+      (r) => r.rowId === rowId && r.kind === "userInput",
+    )!;
+    await this.deltas([
+      {
+        op: "row.upserted",
+        row: {
+          ...row,
+          actions: { canEdit: true, editDisposition: "rewind" },
+        } as ConversationRow,
       },
     ]);
   }
@@ -961,6 +978,108 @@ export class FakeBridge implements HostBridge {
                 response: "Restored 1 file.",
               },
             };
+          }
+        } else if (type === "editUserQuery") {
+          const envelope = params.envelope;
+          const { target, newText } = payload;
+          this.edits.push({ envelope });
+          const atDecision = this.state.revision;
+          if (envelope.baseRevision !== atDecision) {
+            result = {
+              commandId,
+              status: "stale",
+              reasonCode: "proto.staleRevision",
+              revisionAtDecision: atDecision,
+            };
+          } else if (envelope.baseLogEpoch !== this.state.logEpoch) {
+            result = {
+              commandId,
+              status: "stale",
+              reasonCode: "proto.staleLogEpoch",
+              revisionAtDecision: atDecision,
+            };
+          } else {
+            const rows = this.state.rows.window;
+            const row = rows.find(
+              (r) =>
+                r.kind === "userInput" &&
+                r.rowId === target?.rowId &&
+                r.entityId === target?.entityId,
+            );
+            const lastRealUser = rows.findLast(
+              (r) => r.kind === "userInput" && r.origin === "realUser",
+            );
+            if (!row || row.kind !== "userInput") {
+              result = {
+                commandId,
+                status: "stale",
+                reasonCode: "proto.staleTarget",
+                revisionAtDecision: atDecision,
+              };
+            } else if (
+              lastRealUser?.rowId !== row.rowId ||
+              row.actions?.canEdit !== true
+            ) {
+              result = {
+                commandId,
+                status: "rejected",
+                reasonCode: "guard.actionUnavailable",
+                revisionAtDecision: atDecision,
+              };
+            } else {
+              // Like ZCode: remove the target turn's rows, then start the new
+              // turn with the edited text under the command's identity.
+              const from = rows.find((r) => r.turnId === row.turnId)!;
+              await this.deltas([{ op: "row.removed", fromRowId: from.rowId }]);
+              this.activeProductTurn = `product-${commandId}`;
+              await this.append({
+                ...this.rowBase(),
+                kind: "turnHeader",
+                origin: "editRerun",
+                executionKind: "agent",
+                sourceCommandId: commandId,
+                state: "running",
+                startedAt: 1,
+              });
+              await this.append({
+                ...this.rowBase(),
+                kind: "userInput",
+                origin: "realUser",
+                text: newText,
+                sourceCommandId: commandId,
+                clientId: "paseo-zcode-provider",
+              });
+              await this.deltas([
+                {
+                  op: "state.updated",
+                  patch: {
+                    control: {
+                      ...this.state.control,
+                      phase: "running",
+                      canStop: true,
+                      activeWorks: [
+                        {
+                          kind: "primaryTurn",
+                          foregroundExecutionId: this.activeProductTurn,
+                          startedAt: 1,
+                        },
+                      ],
+                    },
+                  },
+                },
+              ]);
+              await this.afterAdmit?.();
+              result = {
+                commandId,
+                status: "accepted",
+                revisionAtDecision: atDecision,
+                result: {
+                  type: "editUserQuery",
+                  disposition: "rewind",
+                  sessionId: this.state.sessionId,
+                },
+              };
+            }
           }
         } else throw new Error(`Unimplemented test command ${type}`);
         break;

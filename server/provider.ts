@@ -73,6 +73,8 @@ export const CAPABILITIES = [
   "session.list",
   "session.metrics",
   "session.persistence",
+  "session.revert.both",
+  "session.revert.conversation",
   "session.revert.files",
   "permission",
 ] as const satisfies readonly ProviderCapability[];
@@ -174,6 +176,11 @@ export class ZCodeConnection implements ProviderConnection {
   private readonly listeners = new Set<(event: ProviderEvent) => void>();
   private readonly sessions = new Map<string, SessionEntry>();
   private readonly opening = new Set<string>();
+  // Local patch: conversation rewind is deferred until the next message
+  // because ZCode's editUserQuery rewinds and resubmits in one command. Keyed
+  // by ZCode's native session ID so the target survives Paseo closing and
+  // reopening the provider session after the rewind.
+  private readonly pendingRewinds = new Map<string, { entityId: string }>();
   private readonly jobs = new Set<Promise<void>>();
   private readonly hosts = new Set<HostBridge>();
   private readonly abort = new AbortController();
@@ -488,6 +495,30 @@ export class ZCodeConnection implements ProviderConnection {
           planTask === undefined && goalText !== undefined
             ? parseGoalCommand(goalText)
             : undefined;
+        // Local patch: the next message after a conversation rewind finishes it
+        // through editUserQuery instead of sending a normal turn.
+        const pendingRewind = this.pendingRewinds.get(entry.native.id);
+        if (pendingRewind) {
+          if (
+            prompt.type === "command" ||
+            planTask !== undefined ||
+            goal !== undefined
+          )
+            throw new AdapterError(
+              "INVALID_CONFIGURATION",
+              "ZCode is waiting for a message to finish the rewind. Send the message again before running commands.",
+            );
+          await entry.native.startTurn(prompt.content, {
+            clientMessageId: input.prompt.clientMessageId,
+            delivery: input.prompt.delivery,
+            clearPendingPermissions: input.prompt.clearPendingPermissions,
+            beforeSend,
+            rewind: { entityId: pendingRewind.entityId },
+          });
+          if (this.pendingRewinds.get(entry.native.id) === pendingRewind)
+            this.pendingRewinds.delete(entry.native.id);
+          return;
+        }
         if (goal?.kind === "empty" || goal?.kind === "unsupported")
           throw new AdapterError(
             "INVALID_CONFIGURATION",
@@ -536,11 +567,23 @@ export class ZCodeConnection implements ProviderConnection {
       case "session.interrupt":
         await entry.native.interrupt();
         break;
-      // Only files can be rewound faithfully: ZCode V4's conversation rewind
-      // (editUserQuery) always resubmits the prompt as a new turn.
-      case "session.revert":
-        await entry.native.revertFiles(input.token);
+      // Local patch: only the last message can rewind the conversation
+      // faithfully. ZCode V4 has no command that truncates the conversation
+      // without resubmitting the prompt, so conversation rewind is deferred
+      // until the next message arrives (editUserQuery).
+      case "session.revert": {
+        if (input.scope === "files") {
+          await entry.native.revertFiles(input.token);
+          break;
+        }
+        const entityId = entry.native.checkConversationRewind(input.token);
+        if (input.scope === "both")
+          await entry.native.revertFiles(input.token, {
+            allowNoFileChanges: true,
+          });
+        this.pendingRewinds.set(entry.native.id, { entityId });
         break;
+      }
       // Paseo asks before releasing an idle runtime; the answer is the reply.
       case "session.can_stop_runtime":
         this.emit({
@@ -927,6 +970,8 @@ function publicError(error: unknown): ProviderError {
       "ZCode resume information could not be saved. The prompt was not sent.",
     REWIND_UNAVAILABLE:
       "ZCode cannot rewind the files for this message. The turn may have no file changes, or the files may have changed outside ZCode.",
+    REWIND_LAST_MESSAGE_ONLY:
+      "ZCode can only rewind the conversation to the last message.",
     SESSION_BUSY:
       "ZCode is busy right now. Try again when the current turn ends.",
   };
